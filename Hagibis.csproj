@@ -1,0 +1,40 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <UseWindowsForms>true</UseWindowsForms>
+    <StartupObject>Dashboard</StartupObject>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Dashboard.cs;Options.cs;Ui.cs;PhotoAlbum.cs;Agenda.cs;GoogleCalendar.cs;Spotify.cs" />
+    <Reference Include="System.Web.Extensions" />
+    <Reference Include="System.Security" />
+    <PackageReference Include="Microsoft.Windows.SDK.Contracts" Version="10.0.19041.1" />
+    <Reference Include="System.Net.Http" />
+    <Reference Include="Microsoft.CSharp" />
+    <PackageReference Include="Google.Apis.Calendar.v3" Version="1.79.0.4358" />
+    <PackageReference Include="Ical.Net" Version="5.2.4" />
+  </ItemGroup>
+  <PropertyGroup Condition="'$(Check)'=='true'">
+    <AssemblyName>AgendaTest</AssemblyName>
+    <StartupObject>AgendaTest</StartupObject>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(Check)'=='true'">
+    <Compile Include="AgendaTest.cs" />
+  </ItemGroup>
+</Project>
+
+
+
+
+
+
+
+
+
+
+
+

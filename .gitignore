@@ -1,0 +1,17 @@
+# Only publish reviewed project files.
+*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/Hagibis.csproj
+!/build.ps1
+!/Agenda.cs
+!/AgendaTest.cs
+!/Dashboard.cs
+!/GoogleCalendar.cs
+!/Options.cs
+!/PhotoAlbum.cs
+!/PhotoTest.cs
+!/SettingsTest.cs
+!/Spotify.cs
+!/Ui.cs
