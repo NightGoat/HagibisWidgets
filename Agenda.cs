@@ -7,6 +7,7 @@ using System.Linq;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Ical.Net;
 using Ical.Net.CalendarComponents;
@@ -32,12 +33,15 @@ sealed class Agenda {
         try{return Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(key),null,DataProtectionScope.CurrentUser));}
         catch(Exception){return "";}
     }
-    public static Agenda[] Fetch(string link,DateTime day,bool includeTomorrow=false,Ui ui=null){
+    public static Agenda[] Fetch(string link,DateTime day,bool includeTomorrow=false,Ui ui=null,
+        CancellationToken cancel=default(CancellationToken)){
+        cancel.ThrowIfCancellationRequested();
         if(!Valid(link))throw new FormatException();
         var request=(HttpWebRequest)WebRequest.Create(link);
         request.AllowAutoRedirect=false;
         request.Timeout=request.ReadWriteTimeout=15000;
         request.AutomaticDecompression=DecompressionMethods.GZip|DecompressionMethods.Deflate;
+        using(cancel.Register(request.Abort))
         using(var response=(HttpWebResponse)request.GetResponse())
         using(var stream=response.GetResponseStream())
         using(var data=new MemoryStream()){
@@ -45,18 +49,20 @@ sealed class Agenda {
             byte[] buf=new byte[32768];
             int n;
             while((n=stream.Read(buf,0,buf.Length))>0){
+                cancel.ThrowIfCancellationRequested();
                 if(data.Length+n>32*1024*1024)throw new IOException();
                 data.Write(buf,0,n);
             }
             var text=Encoding.UTF8.GetString(data.ToArray());
-            var today=Parse(text,day,ui);
-            return includeTomorrow && today.Length==0?Parse(text,day.AddDays(1),ui):today;
+            var today=Parse(text,day,ui,cancel);
+            return includeTomorrow && today.Length==0?Parse(text,day.AddDays(1),ui,cancel):today;
         }
     }
     static DateTime Local(CalDateTime d){
         return !d.HasTime || d.IsFloating ? d.Value : d.AsUtc.ToLocalTime();
     }
-    public static Agenda[] Parse(string text,DateTime day,Ui ui=null){
+    public static Agenda[] Parse(string text,DateTime day,Ui ui=null,CancellationToken cancel=default(CancellationToken)){
+        cancel.ThrowIfCancellationRequested();
         if(!text.Contains("BEGIN:VCALENDAR") || !text.Contains("END:VCALENDAR"))throw new FormatException();
         var calendar=Calendar.Load(text);
         string untitled=(ui??Ui.Resolve("auto"))["Untitled"];
@@ -66,6 +72,7 @@ sealed class Agenda {
         var from=new CalDateTime(day.AddDays(-1).ToUniversalTime());
         var until=new CalDateTime(next.AddDays(1).ToUniversalTime());
         foreach(var occ in calendar.GetOccurrences<CalendarEvent>(from).TakeWhileBefore(until)){
+            cancel.ThrowIfCancellationRequested();
             var ev=occ.Source as CalendarEvent;
             if(ev==null || String.Equals(ev.Status,"CANCELLED",StringComparison.OrdinalIgnoreCase))continue;
             var start=Local(occ.Period.StartTime);
@@ -81,7 +88,18 @@ sealed class Agenda {
 partial class Dashboard {
     Agenda[] entries=new Agenda[0];
     DateTime agendaDate,refreshAt;
-    bool fetching,loginWarning;
+    readonly RetryDelay agendaRetry=new RetryDelay();
+    bool loginWarning;
+    CancellationTokenSource agendaRequest;
+    void ConfigureAgenda(Options next){
+        if(options.Enabled[1]==next.Enabled[1] && options.UseCalendar==next.UseCalendar &&
+           options.UseGoogle==next.UseGoogle && options.Language==next.Language &&
+           (next.UseGoogle?options.GoogleKey==next.GoogleKey:options.CalendarKey==next.CalendarKey))return;
+        agendaRequest?.Cancel();
+        agendaRetry.Reset();
+        entries=new Agenda[0];agendaPage=0;tomorrow=calendarError=loginWarning=false;
+        refreshAt=DateTime.MinValue;
+    }
     bool tomorrow,calendarError;
     int agendaPage;
     Rectangle agendaBounds;
@@ -94,39 +112,48 @@ partial class Dashboard {
         Redraw(BoardPart.Date);
     }
     async void SyncAgenda(){
+        if(!HasCalendar || agendaRequest!=null)return;
         var requested=options;
         var language=ui;
         var day=DateTime.Today;
-        fetching=true;
+        var request=new CancellationTokenSource();
+        agendaRequest=request;
         try{
             Agenda[] results;
             if(requested.UseGoogle){
                 var account=GoogleAccount.Open(requested.GoogleKey);
                 if(account==null)throw new InvalidOperationException();
-                using(var timeout=new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(60)))
+                using(var timeout=CancellationTokenSource.CreateLinkedTokenSource(request.Token))
                 {
+                    timeout.CancelAfter(TimeSpan.FromSeconds(60));
                     results=await account.Today(day,timeout.Token,language);
+                    timeout.Token.ThrowIfCancellationRequested();
                     if(results.Length==0)results=await account.Today(day.AddDays(1),timeout.Token,language);
                 }
-                loginWarning=false;
-            }else results=await Task.Run(()=>Agenda.Fetch(Agenda.Unlock(requested.CalendarKey),day,true,language));
-            if(requested!=options || day!=DateTime.Today)return;
+            }else results=await Task.Run(()=>Agenda.Fetch(Agenda.Unlock(requested.CalendarKey),day,true,language,request.Token),request.Token);
+            if(IsDisposed || request.IsCancellationRequested || day!=DateTime.Today)return;
+            loginWarning=false;
+            agendaRetry.Reset();
             entries=results;agendaDate=day;refreshAt=DateTime.UtcNow.AddMinutes(5);
             tomorrow=results.Length>0 && results.All(e=>e.Start>=day.AddDays(1));
             calendarError=false;
             if(agendaPage*3>=results.Length)agendaPage=0;
         }catch(Exception ex){
-            if(requested==options){
-                if(requested.UseGoogle && !loginWarning && tray!=null && (ex is Google.Apis.Auth.OAuth2.Responses.TokenResponseException || ex is InvalidOperationException)){
+            if(!IsDisposed && !request.IsCancellationRequested && day==DateTime.Today){
+                if(requested.UseGoogle && !loginWarning && tray!=null &&
+                    (ex is Google.Apis.Auth.OAuth2.Responses.TokenResponseException || ex is InvalidOperationException ||
+                    ex is Google.GoogleApiException apiError && apiError.HttpStatusCode==HttpStatusCode.Unauthorized)){
                     loginWarning=true;
                     tray.ShowBalloonTip(7000,ui["GoogleCalendar"],ui["GoogleReconnect"],System.Windows.Forms.ToolTipIcon.Warning);
                 }
                 calendarError=true;
-                refreshAt=DateTime.UtcNow.AddMinutes(1);
+                refreshAt=DateTime.UtcNow+agendaRetry.Next();
             }
         }finally{
-            fetching=false;
-            if(requested==options)Redraw(BoardPart.Date);
+            agendaRequest=null;
+            bool canceled=request.IsCancellationRequested;
+            request.Dispose();
+            if(!IsDisposed && !canceled)Redraw(BoardPart.Date);
         }
     }
     void AdvanceAgenda(DateTime day){
@@ -135,7 +162,7 @@ partial class Dashboard {
             entries=new Agenda[0];agendaDate=day;refreshAt=DateTime.MinValue;
             agendaPage=0;tomorrow=calendarError=false;
         }
-        if(!fetching && DateTime.UtcNow>=refreshAt)SyncAgenda();
+        if(!connection.Down && agendaRequest==null && DateTime.UtcNow>=refreshAt)SyncAgenda();
     }
     bool AgendaChanged(DateTime before,DateTime now){
         if(entries.Length==1)
@@ -227,7 +254,7 @@ partial class Dashboard {
         var dateColor=options.Tint(1);
         var fg=Contrast(dateColor);
         string month=culture.DateTimeFormat.MonthGenitiveNames[now.Month-1];
-        if(entries.Length==0 && !calendarError && refreshAt!=DateTime.MinValue){
+        if(!connection.Active && entries.Length==0 && !calendarError && refreshAt!=DateTime.MinValue){
             Box(g,dateColor,0,0,w,h,48);
             DrawWideDate(g,now,month,fg,w,h);
             g.Restore(state);return;
@@ -237,6 +264,10 @@ partial class Dashboard {
         Label(g,now.Day.ToString(),fg,21,h/2-63,dateWidth-42,126,false,-1,true,true);
         Label(g,month,fg,21,h-64,dateWidth-42,35,false,-1,true,true);
 
+        if(connection.Active){
+            DrawConnection(g,x,width,h);
+            g.Restore(state);return;
+        }
         var rows=entries.OrderBy(e=>e.End<=now?2:e.AllDay?1:0).ThenBy(e=>e.Start).ToArray();
         int count=Math.Min(3,rows.Length-agendaPage*3);
         if(count<=0){

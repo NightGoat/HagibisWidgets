@@ -1,13 +1,16 @@
 # Only publish reviewed project files.
 *
 !/.gitignore
+!/AGENTS.md
 !/README.md
 !/LICENSE
 !/Hagibis.csproj
 !/build.ps1
 !/Agenda.cs
+!/Alerts.cs
 !/AgendaTest.cs
 !/Dashboard.cs
+!/Precipitation.cs
 !/GoogleCalendar.cs
 !/Options.cs
 !/PhotoAlbum.cs

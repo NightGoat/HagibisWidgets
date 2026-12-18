@@ -3,6 +3,19 @@
 A Windows dashboard for a 960 × 640 Hagibis secondary display. Keep the time,
 weather, calendar, and CPU and RAM usage in view while you work.
 
+### Alerts
+
+When a calendar is configured, five seconds without Windows-reported Internet
+access replaces events with an outage timer. The date stays visible. On
+reconnection a green confirmation appears for three seconds as events refresh.
+
+The system tile overrides music and system stats after ten seconds at or
+above the configured threshold (CPU 95 °C, GPU 85 °C by default). The warning
+clears more than 5 °C below that threshold. These are display settings only.
+NVIDIA GPUs use NVML. The app also reads WMI sensors from LibreHardwareMonitor
+or OpenHardwareMonitor. Missing readings disable the corresponding warning. Open Settings → Sensors
+to see available readings and adjust the alert thresholds.
+
 ![Hagibis Widgets showing the clock, weather, CPU and RAM usage, date, and animated cat](dashboard.png)
 
 Choose which widgets to show, customize their colors, and schedule night dimming.
@@ -22,7 +35,7 @@ Run these commands in PowerShell from the project directory.
 .\Hagibis.exe
 ```
 
-The build script copies the executable and its dependencies to the project
+The build script copies the executable and their dependencies to the project
 directory. On startup, the app looks for a 960 × 640 display. Left-click
 the system tray icon to choose another monitor or change widget settings.
 
@@ -46,6 +59,30 @@ file, your OAuth credentials, and private calendar links out of version control.
 The repository uses an allowlist in `.gitignore` to keep local data private.
 When adding a C# source file, include it in both `.gitignore` and the compile
 list in `Hagibis.csproj`.
+
+## Tests
+
+On Windows, build the test executable and run it from an ignored output
+directory. The tests use generated data and mock HTTP responses.
+
+```powershell
+dotnet build Hagibis.csproj -c Release -p:Check=true
+if ($LASTEXITCODE -ne 0) { throw "Test build failed" }
+Push-Location bin\Release\net48
+try {
+    & .\AgendaTest.exe
+    if ($LASTEXITCODE -ne 0) { throw "Main tests failed" }
+    foreach ($suite in '--weather', '--alerts', '--sensor-settings') {
+        & .\AgendaTest.exe $suite
+        if ($LASTEXITCODE -ne 0) { throw "Test suite failed ($suite)" }
+    }
+} finally {
+    Pop-Location
+}
+```
+
+The alerts suite also reads the available Windows temperature sensors and
+connectivity status locally.
 
 ## License
 

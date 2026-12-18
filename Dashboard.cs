@@ -4,10 +4,60 @@ using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using Timer=System.Windows.Forms.Timer;
+
+sealed class RetryDelay {
+    int minutes=1;
+    public TimeSpan Next(){
+        var delay=TimeSpan.FromMinutes(minutes);
+        minutes=Math.Min(minutes*2,15);
+        return delay;
+    }
+    public void Reset(){minutes=1;}
+}
+
+static class OpenMeteo {
+    const int MaxResponseBytes=256*1024;
+    static readonly TimeSpan Timeout=TimeSpan.FromSeconds(15);
+    static readonly HttpClient client=new HttpClient(new HttpClientHandler{
+        AllowAutoRedirect=false,UseCookies=false,
+        AutomaticDecompression=DecompressionMethods.GZip
+    }){
+        Timeout=Timeout,MaxResponseContentBufferSize=MaxResponseBytes
+    };
+
+    internal sealed class RateLimited : HttpRequestException {
+        public readonly DateTime RetryAt;
+        public RateLimited(DateTime retryAt):base("Open-Meteo rate limit"){RetryAt=retryAt;}
+    }
+
+    public static Task<string> Get(string url,CancellationToken cancel=default(CancellationToken)){
+        return Get(client,url,cancel);
+    }
+
+    internal static async Task<string> Get(HttpClient transport,string url,CancellationToken cancel){
+        using(var deadline=CancellationTokenSource.CreateLinkedTokenSource(cancel)){
+            deadline.CancelAfter(Timeout);
+            using(var response=await transport.GetAsync(url,HttpCompletionOption.ResponseHeadersRead,deadline.Token).ConfigureAwait(false)){
+                var retry=response.Headers.RetryAfter;
+                if(((int)response.StatusCode==429 || response.StatusCode==HttpStatusCode.ServiceUnavailable) && retry!=null)
+                    throw new RateLimited(retry.Date?.UtcDateTime ?? DateTime.UtcNow+retry.Delta.Value);
+                response.EnsureSuccessStatusCode();
+                using(deadline.Token.Register(response.Dispose)){
+                    deadline.Token.ThrowIfCancellationRequested();
+                    await response.Content.LoadIntoBufferAsync(MaxResponseBytes).ConfigureAwait(false);
+                    return await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                }
+            }
+        }
+    }
+}
 
 partial class Dashboard : Form {
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
@@ -19,35 +69,55 @@ partial class Dashboard : Form {
     [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx(ref Memory info);
 
     class Forecast {
+        public Outlook outlook;
         public double temperature_2m {get;set;}
         public double apparent_temperature {get;set;}
         public int weather_code {get;set;}
         public int is_day {get;set;}
     }
-    class Response { public Forecast current {get;set;} }
-    static Forecast Download(Options o){
-        using(var client=new WebClient()){
-            var json=client.DownloadString("https://api.open-meteo.com/v1/forecast?latitude="+o.Lat.ToString(CultureInfo.InvariantCulture)+"&longitude="+o.Lon.ToString(CultureInfo.InvariantCulture)+"&current=temperature_2m,weather_code,is_day,apparent_temperature");
-            return new JavaScriptSerializer().Deserialize<Response>(json).current;
-        }
+    class Response {
+        public Forecast current {get;set;}
+        public Outlook minutely_15 {get;set;}
+    }
+    static async Task<Forecast> Download(Options o,CancellationToken cancel=default(CancellationToken)){
+        var json=await OpenMeteo.Get("https://api.open-meteo.com/v1/forecast?latitude="+o.Lat.ToString(CultureInfo.InvariantCulture)+"&longitude="+o.Lon.ToString(CultureInfo.InvariantCulture)+"&current=temperature_2m,weather_code,is_day,apparent_temperature"+
+                "&minutely_15=weather_code,precipitation&forecast_minutely_15=12&timeformat=unixtime",cancel).ConfigureAwait(false);
+        cancel.ThrowIfCancellationRequested();
+        var result=new JavaScriptSerializer().Deserialize<Response>(json);
+        if(result?.current==null)throw new FormatException();
+        result.current.outlook=result.minutely_15;
+        return result.current;
     }
     Forecast weather;
-    bool offline, loading;
-    DateTime nextFetch, lastSuccess;
+    bool offline;
+    CancellationTokenSource weatherRequest;
+    readonly RetryDelay weatherRetry=new RetryDelay();
+    DateTime nextFetch, lastSuccess, weatherRetryAfter;
     async void RefreshWeather(){
-        loading=true;
+        if(!options.Enabled[2] || weatherRequest!=null || DateTime.UtcNow<weatherRetryAfter)return;
+        var request=new CancellationTokenSource();
+        weatherRequest=request;
         var requested=options;
         try {
-            var result=await Task.Run(()=>Download(requested));
-            if(result==null) throw new FormatException();
+            var result=await Download(requested,request.Token);
+            if(request.IsCancellationRequested || IsDisposed)return;
+            weatherRetry.Reset();
             weather=result;
             lastSuccess=DateTime.UtcNow;
             offline=false;
-        } catch(Exception){ offline=true; }
-        nextFetch=DateTime.UtcNow.AddMinutes(offline?1:10);
-        if(requested.Lat!=options.Lat || requested.Lon!=options.Lon){weather=null;nextFetch=DateTime.MinValue;}
-        loading=false;
-        Redraw(BoardPart.Left);
+            nextFetch=DateTime.UtcNow.AddMinutes(10);
+        }catch(Exception ex){
+            if(ex is OpenMeteo.RateLimited limited && limited.RetryAt>weatherRetryAfter)
+                weatherRetryAfter=limited.RetryAt;
+            if(request.IsCancellationRequested || IsDisposed)return;
+            offline=true;
+            nextFetch=DateTime.UtcNow+weatherRetry.Next();
+        }finally{
+            weatherRequest=null;
+            bool canceled=request.IsCancellationRequested;
+            request.Dispose();
+            if(!canceled && !IsDisposed)Redraw(BoardPart.Left);
+        }
     }
     long oldIdle, oldTotal;
     int cpu=-1, ram=-1;
@@ -79,14 +149,22 @@ partial class Dashboard : Form {
     Preferences preferences;
     PhotoAlbum scanningAlbum;
     void Configure(Options o){
+        if(!o.Enabled[2])weatherRequest?.Cancel();
         if(options.Lat!=o.Lat || options.Lon!=o.Lon){
-            weather=null;offline=false;nextFetch=DateTime.MinValue;
+            weatherRequest?.Cancel();
+            weather=null;offline=false;nextFetch=DateTime.MinValue;weatherRetry.Reset();
         }
+        if(options.Enabled[3]!=o.Enabled[3] || options.CpuAlert!=o.CpuAlert || options.GpuAlert!=o.GpuAlert){
+            heat=new HeatAlert();
+            latest=new Temperatures();
+            nextHeat=0;
+        }
+        ConfigureAgenda(o);
         options=o;
+        if(!HasCalendar)connection=new ConnectionAlert();
         ui=Ui.Resolve(o.Language);
         if(ContextMenuStrip!=null)LocalizeMenu();
         if(!o.Spotify || !o.Enabled[3])StopSpotify();
-        entries=new Agenda[0];agendaPage=0;tomorrow=calendarError=false;refreshAt=DateTime.MinValue;
         bool full=!o.Enabled.Take(4).Any(x=>x);
         if(album==null || !album.Matches(o.Folder,o.Interval,full) || !o.Enabled[4]){
             album?.Dispose();
@@ -99,6 +177,7 @@ partial class Dashboard : Form {
     void Settings(){
         if(preferences!=null){preferences.Activate();return;}
         preferences=new Preferences(options,Configure){Icon=tray.Icon,TopMost=true};
+        UpdateSensorPanel();
         preferences.FormClosed+=(s,e)=>{preferences=null;Wake();};
         preferences.Show();
         preferences.Activate();
@@ -154,6 +233,8 @@ partial class Dashboard : Form {
     }
     protected override void Dispose(bool disposing){
         if(disposing){
+            weatherRequest?.Cancel();
+            agendaRequest?.Cancel();
             timer.Dispose();
             StopSpotify();
             album?.Dispose();
@@ -184,7 +265,7 @@ partial class Dashboard : Form {
                 System.Diagnostics.Process.Start("explorer.exe","\""+photoDir+"\"");
             } catch(Exception ex){ MessageBox.Show(ex.Message,Text); }
         }).Name="OpenPhotoFolder";
-        menu.Items.Add("",null,(s,e)=>{if(!loading)RefreshWeather();}).Name="RefreshWeather";
+        menu.Items.Add("",null,(s,e)=>RefreshWeather()).Name="RefreshWeather";
         menu.Items.Add("",null,(s,e)=>{if(preferences==null || !preferences.Revoking)Application.ExitThread();}).Name="Exit";
         ContextMenuStrip=menu;
         LocalizeMenu();
@@ -203,7 +284,8 @@ partial class Dashboard : Form {
         if(!timer.Enabled)return;
         int interval=1000;
         if(Visible){
-            if(options.Enabled[4] && album.Animating)interval=80;
+            if(connection.Until>ms)interval=(int)Math.Min(interval,connection.Until-ms);
+            if(options.Enabled[4] && album.Animating)interval=Math.Min(interval,album.AnimationInterval);
             if(captionVisible)interval=(int)Math.Min(interval,Math.Max(1,song.CaptionUntil-ms));
         }
         if(timer.Interval!=interval)timer.Interval=interval;
@@ -214,13 +296,17 @@ partial class Dashboard : Form {
         if(lastSecond!=second){
             lastSecond=second;
             var target=options.Target();
-            if(target==null || (target.Primary && preferences!=null)){
+            bool showBoard=target!=null && (!target.Primary || preferences==null);
+            if((showBoard || preferences?.SensorsVisible==true) &&
+                options.Enabled[3] && !readingHeat && ms>=nextHeat)ReadHeat();
+            if(!showBoard){
                 if(Visible) Hide();
                 ScheduleTick(ms);
                 return;
             }
             if(Bounds!=target.Bounds) Bounds=target.Bounds;
             if(!Visible) Show();
+            CheckAlerts(ms);
             if(options.Enabled[3] && !ShowsSpotify){
                 int oldCpu=cpu,oldRam=ram;
                 Sample();
@@ -230,8 +316,8 @@ partial class Dashboard : Form {
             var now=DateTime.Now;
             AdvanceAgenda(now.Date);
             if(options.Enabled[4] && scanningAlbum!=album && album.ShouldScan(second))CheckPhotos(second);
-            if(options.Enabled[2] && !loading && DateTime.UtcNow>=nextFetch) RefreshWeather();
-            if(options.Enabled[0] && now.Ticks/TimeSpan.TicksPerMinute!=lastFrame.Ticks/TimeSpan.TicksPerMinute)
+            if(options.Enabled[2] && weatherRequest==null && DateTime.UtcNow>=nextFetch) RefreshWeather();
+            if((options.Enabled[0] || options.Enabled[2]) && now.Ticks/TimeSpan.TicksPerMinute!=lastFrame.Ticks/TimeSpan.TicksPerMinute)
                 Redraw(BoardPart.Left);
             if(options.Enabled[1] && (now.Date!=lastFrame.Date || HasCalendar && AgendaChanged(lastFrame,now)))
                 Redraw(BoardPart.Date);
@@ -244,6 +330,7 @@ partial class Dashboard : Form {
                 Invalidate();
             lastFrame=now;
         }
+        if(connection.Expire(ms))Redraw(BoardPart.Date);
         if(captionVisible && ms>=song.CaptionUntil){
             captionVisible=false;
             Redraw(BoardPart.System);
@@ -280,7 +367,7 @@ partial class Dashboard : Form {
         using(var view=new Dashboard()){
             if(args.Contains("--preview")){
                 view.Sample();
-                try {view.weather=Download(view.options);}catch(Exception ex){view.offline=true;System.IO.File.WriteAllText("weather-error.log",ex.ToString());}
+                try {view.weather=Download(view.options).GetAwaiter().GetResult();}catch(Exception ex){view.offline=true;System.IO.File.WriteAllText("weather-error.log",ex.ToString());}
                 System.Threading.Thread.Sleep(500);
                 view.Sample();
                 using(var g=Graphics.FromImage(view.backdrop)){
@@ -399,11 +486,16 @@ partial class Dashboard : Form {
         }
     }
     void Tile(Graphics g,DateTime now,int id,Rectangle r){
+        if(id==3 && heat.Device!=null){DrawHeat(g,r);return;}
         var state=g.Save();
         if(id==3 && song!=null && (song.Art!=null || captionVisible)){
             int side=Math.Min(r.Width,r.Height);
             var square=new Rectangle(r.X+(r.Width-side)/2,r.Y+(r.Height-side)/2,side,side);
             DrawSpotify(g,song,square,captionVisible);
+            g.Restore(state);
+            return;
+        }
+        if(id==2 && !offline && weather!=null && DrawPrecipitation(g,now,r)){
             g.Restore(state);
             return;
         }
@@ -438,15 +530,22 @@ partial class Dashboard : Form {
     bool MissingWeather {
         get{return weather==null || (offline && DateTime.UtcNow-lastSuccess>TimeSpan.FromHours(1));}
     }
+    int CurrentCode {
+        get {
+            var data=weather.outlook;
+            int i=data==null?-1:data.Index(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            return i<0?weather.weather_code:data.weather_code[i]??weather.weather_code;
+        }
+    }
     string Conditions(){
         if(offline)return ui["Offline"];
         if(weather==null)return ui["Loading"];
-        int code=weather.weather_code;
+        int code=CurrentCode;
         return code==0?ui["Clear"]:code<=2?ui["Cloudy"]:code==3?ui["Overcast"]:code<51?ui["Fog"]:code<60?ui["Drizzle"]:Snow(code)?ui["Snow"]:code>=95?ui["Thunder"]:ui["Rain"];
     }
     static bool Snow(int code){return (code>=71 && code<=77)||code==85||code==86;}
     void WeatherIcon(Graphics g,Color fg){
-        int code=weather.weather_code;
+        int code=CurrentCode;
         bool sun=code<3,wet=code>=51,snow=Snow(code);
         if(sun){
             int x=code==0?72:62;

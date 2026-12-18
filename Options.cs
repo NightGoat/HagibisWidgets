@@ -2,7 +2,7 @@ using System;
 using System.IO;
 using System.Drawing;
 using System.Linq;
-using System.Net;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using System.Collections.Generic;
@@ -13,6 +13,7 @@ class Options {
     public string Monitor="", Folder=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"Photos");
     public int Interval=300, Start=22*60, End=7*60, Brightness=35;
     public bool Night=false,Spotify=true;
+    public int CpuAlert=95,GpuAlert=85;
     public string CalendarKey="",GoogleKey="";
     public bool UseGoogle=false;
     public bool UseCalendar=false;
@@ -79,12 +80,9 @@ class Place {
     internal string DisplayName;
     public override string ToString(){return DisplayName??String.Join(", ",new[]{name,admin1,country}.Where(s=>!String.IsNullOrEmpty(s)).Distinct());}
     class Results {public Place[] results {get;set;}}
-    public static Place[] Search(string q,Ui ui=null){
-        using(var client=new WebClient()){
-            client.Encoding=System.Text.Encoding.UTF8;
-            var json=client.DownloadString("https://geocoding-api.open-meteo.com/v1/search?language="+(ui??Ui.Resolve("auto")).Code+"&count=12&name="+Uri.EscapeDataString(q));
-            return new JavaScriptSerializer().Deserialize<Results>(json).results??new Place[0];
-        }
+    public static async Task<Place[]> Search(string q,Ui ui=null){
+        var json=await OpenMeteo.Get("https://geocoding-api.open-meteo.com/v1/search?language="+(ui??Ui.Resolve("auto")).Code+"&count=12&name="+Uri.EscapeDataString(q));
+        return new JavaScriptSerializer().Deserialize<Results>(json).results??new Place[0];
     }
 }
 
@@ -221,6 +219,7 @@ partial class Preferences : Form {
         Put(new Label{ForeColor=Color.DimGray},20,161,520,132,ui["CalendarHelp"]);
         useCalendar.CheckedChanged+=(s,e)=>{if(useCalendar.Checked)widgets[1].Checked=true;};
         GoogleTab();
+        SensorTab();
         var languageLabel=new Label{Text=ui["Language"],Bounds=new Rectangle(16,393,267,21)};
         languages=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Bounds=new Rectangle(16,417,267,32),AccessibleName=languageLabel.Text};
         languages.Items.AddRange(new[]{ui["WindowsLanguage"],"Русский","English","Svenska"});
@@ -239,6 +238,49 @@ partial class Preferences : Form {
         Location=new Point(area.Left+(area.Width-Width)/2,area.Top+(area.Height-Height)/2);
     }
     public void ShowCalendar(){tabs.SelectedIndex=6;}
+    TabPage sensorPage;
+    Label cpuValue,gpuValue,sensorStatus;
+    NumericUpDown cpuLimit,gpuLimit;
+    string lastStatus="SensorIdle";
+    public bool SensorsVisible=>tabs.SelectedTab==sensorPage;
+    void SensorTab(){
+        Tab(ui["Sensors"]);
+        sensorPage=page;
+        cpuValue=SensorCard("CPU",20,edit.CpuAlert,out cpuLimit);
+        gpuValue=SensorCard("GPU",288,edit.GpuAlert,out gpuLimit);
+        Put(new Label{ForeColor=Color.DimGray},20,128,524,46,ui["HeatHelp"]);
+        sensorStatus=Put(new Label(),20,181,524,38);
+        Put(new Label{ForeColor=Color.DimGray},20,226,524,62,ui["SensorHelp"]);
+        widgets[3].CheckedChanged+=(s,e)=>RefreshSensorStatus();
+        RefreshSensorStatus();
+    }
+    Label SensorCard(string name,int x,int limit,out NumericUpDown field){
+        var bg=Color.FromArgb(240,245,251);
+        Put(new Label{BackColor=bg,Font=new Font(Font,FontStyle.Bold),Padding=new Padding(14,0,0,0)},x,14,68,61,name);
+        var value=Put(new Label{BackColor=bg,Font=new Font("Segoe UI",19,FontStyle.Bold),Padding=new Padding(0,0,14,0)},x+68,14,188,61,"—");
+        value.TextAlign=ContentAlignment.MiddleRight;
+        Put(new Label(),x,83,142,30,ui["SensorLimit"]);
+        field=Put(new NumericUpDown{Minimum=40,Maximum=120,Value=Math.Max(40,Math.Min(limit,120)),AccessibleName=name+" "+ui["SensorLimit"]},x+146,86,74,28);
+        Put(new Label(),x+226,83,30,30,"°C");
+        return value;
+    }
+    public void ShowSensors(int cpu,int gpu,string status){
+        SetTemperature(cpuValue,cpu,cpuLimit.Value);
+        SetTemperature(gpuValue,gpu,gpuLimit.Value);
+        lastStatus=status;
+        RefreshSensorStatus();
+    }
+    static void SetTemperature(Label label,int value,decimal limit){
+        label.Text=value>0?value+" °C":"—";
+        label.ForeColor=value<=0?Color.Gray:value>=limit?Color.Firebrick:Color.FromArgb(24,92,190);
+    }
+    void RefreshSensorStatus(){
+        bool enabled=widgets[3].Checked;
+        cpuLimit.Enabled=gpuLimit.Enabled=enabled;
+        string key=enabled!=edit.Enabled[3]?"SensorPending":lastStatus;
+        sensorStatus.Text=ui[key];
+        sensorStatus.ForeColor=key=="SensorAvailable"?Color.SeaGreen:Color.FromArgb(55,66,79);
+    }
     void PaintColors(){
         for(int i=0;i<6;i++)swatches[i].BackColor=edit.Tint(i);
         int index=Array.FindIndex(Options.Palettes,x=>x.SequenceEqual(edit.Colors));
@@ -250,7 +292,7 @@ partial class Preferences : Form {
         search.Enabled=save.Enabled=query.Enabled=false;
         feedback.Text=ui["Searching"];
         try{
-            var results=await System.Threading.Tasks.Task.Run(()=>Place.Search(q,ui));
+            var results=await Place.Search(q,ui);
             if(IsDisposed)return;
             if(results.Length==0){feedback.Text=ui["CityNotFound"];return;}
             lastQuery=q;
@@ -264,6 +306,8 @@ partial class Preferences : Form {
         edit.Enabled=widgets.Select(x=>x.Checked).ToArray();
         if(!edit.Enabled.Any(x=>x)){tabs.SelectedIndex=0;MessageBox.Show(this,ui["SelectWidget"]);return;}
         edit.Spotify=music.Checked;
+        edit.CpuAlert=(int)cpuLimit.Value;
+        edit.GpuAlert=(int)gpuLimit.Value;
         edit.Monitor=ids[monitors.SelectedIndex];
         edit.Folder=folder.Text;edit.Interval=(int)interval.Value;
         if(query.Text.Trim()!=lastQuery){

@@ -68,7 +68,7 @@ sealed class GoogleAccount {
             Prompt="select_account consent",DataStore=null
         });
     }
-    static CalendarService Service(UserCredential auth){
+    static CalendarService Service(Google.Apis.Http.IConfigurableHttpClientInitializer auth){
         return new CalendarService(new BaseClientService.Initializer{ApplicationName="Hagibis Widgets",HttpClientInitializer=auth});
     }
     UserCredential Restore(GoogleAuthorizationCodeFlow flow){
@@ -130,31 +130,40 @@ sealed class GoogleAccount {
         return rows.Where(x=>String.IsNullOrEmpty(x.Uid)||seen.Add(Tuple.Create(x.Uid,x.Start))).OrderBy(x=>x.Start).ToArray();
     }
     public async Task<Agenda[]> Today(DateTime day,CancellationToken cancel,Ui ui){
-        using(var flow=Flow())
-        using(var service=Service(Restore(flow))){
-            var rows=new List<Agenda>();
-            foreach(var cal in Calendars.Where(c=>c.Selected)){
-                var request=service.Events.List(cal.Id);
-                request.TimeMinDateTimeOffset=new DateTimeOffset(day);
-                request.TimeMaxDateTimeOffset=new DateTimeOffset(day.AddDays(1));
-                request.SingleEvents=true;request.ShowDeleted=false;
-                request.Fields="nextPageToken,items(iCalUID,status,start,end,summary,attendees(self,responseStatus))";
-                try{
-                    do{
-                        var page=await request.ExecuteAsync(cancel);
-                        if(page.Items!=null)foreach(var e in page.Items){
-                            var row=ConvertEvent(e,cal,day,ui);
-                            if(row!=null)rows.Add(row);
-                        }
-                        request.PageToken=page.NextPageToken;
-                    }while(!String.IsNullOrEmpty(request.PageToken));
-                }catch(Google.GoogleApiException ex) when((int)ex.HttpStatusCode==404 || (int)ex.HttpStatusCode==403){
-                    // A shared calendar may have been removed. Keep other calendars available.
-                    continue;
-                }
-            }
-            return Merge(rows);
+        using(var flow=Flow()){
+            // Use the widget's cancellation token for OAuth instead of SDK background refresh.
+            var auth=Restore(flow);
+            if(!await auth.RefreshTokenAsync(cancel))throw new InvalidOperationException();
+            cancel.ThrowIfCancellationRequested();
+            using(var service=Service(GoogleCredential.FromAccessToken(auth.Token.AccessToken)))
+                return await ReadDay(service,day,cancel,ui);
         }
+    }
+
+    async Task<Agenda[]> ReadDay(CalendarService service,DateTime day,CancellationToken cancel,Ui ui){
+        var rows=new List<Agenda>();
+        foreach(var cal in Calendars.Where(c=>c.Selected)){
+            var request=service.Events.List(cal.Id);
+            request.TimeMinDateTimeOffset=new DateTimeOffset(day);
+            request.TimeMaxDateTimeOffset=new DateTimeOffset(day.AddDays(1));
+            request.SingleEvents=true;request.ShowDeleted=false;
+            request.Fields="nextPageToken,items(iCalUID,status,start,end,summary,attendees(self,responseStatus))";
+            try{
+                do{
+                    cancel.ThrowIfCancellationRequested();
+                    var page=await request.ExecuteAsync(cancel);
+                    if(page.Items!=null)foreach(var e in page.Items){
+                        var row=ConvertEvent(e,cal,day,ui);
+                        if(row!=null)rows.Add(row);
+                    }
+                    request.PageToken=page.NextPageToken;
+                }while(!String.IsNullOrEmpty(request.PageToken));
+            }catch(Google.GoogleApiException ex) when((int)ex.HttpStatusCode==404 || (int)ex.HttpStatusCode==403){
+                // A shared calendar may have been removed. Keep other calendars available.
+                continue;
+            }
+        }
+        return Merge(rows);
     }
 }
 

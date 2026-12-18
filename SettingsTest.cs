@@ -5,24 +5,36 @@ using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using System.Windows.Forms;
-using System.Net;
 class SettingsTest {
  static BindingFlags inst=BindingFlags.NonPublic|BindingFlags.Instance;
  static void Check(bool ok){if(!ok)throw new Exception("Failed");}
- [STAThread] static void Main(string[] args){
-  Application.EnableVisualStyles();
-  ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
+ public static void Run(){
   var dir=Directory.CreateDirectory("checks-"+Guid.NewGuid()).FullName;
-  Console.WriteLine(dir);
   string json=Path.Combine(dir,"settings.json"),link=Path.Combine(dir,"test.lnk");
   var flags=BindingFlags.NonPublic|BindingFlags.Static;
-  typeof(Options).GetField("file",flags).SetValue(null,json);
-  typeof(Options).GetField("link",flags).SetValue(null,link);
+  var settingsField=typeof(Options).GetField("file",flags);
+  var startupField=typeof(Options).GetField("link",flags);
+  var originalSettings=settingsField.GetValue(null);
+  var originalStartup=startupField.GetValue(null);
+  try{
+   settingsField.SetValue(null,json);
+   startupField.SetValue(null,link);
+   VerifySettings(dir,json,link);
+  }finally{
+   settingsField.SetValue(null,originalSettings);
+   startupField.SetValue(null,originalStartup);
+   foreach(var file in Directory.GetFiles(dir))File.Delete(file);
+   Directory.Delete(dir);
+  }
+ }
+ static void VerifySettings(string dir,string json,string link){
   var o=new Options{Night=true,Interval=8};
   Check(o.Dim(0)&&o.Dim(1320)&&!o.Dim(420)&&!o.Dim(720));
   o.Save(true);Check(Options.Auto&&Options.Load().Interval==8);
   File.WriteAllText(json,File.ReadAllText(json).Replace("\"Language\":\"auto\",",""));
   Check(Options.Load().Language=="auto"&&Options.Load().Interval==8);
+  File.WriteAllText(json,"invalid settings");
+  Check(Options.Load().Interval==new Options().Interval);
   Check(Ui.Resolve("auto",CultureInfo.GetCultureInfo("sv-FI")).Code=="sv");
   Check(Ui.Resolve("auto",CultureInfo.GetCultureInfo("ru-RU")).Code=="ru");
   Check(Ui.Resolve("auto",CultureInfo.GetCultureInfo("de-DE")).Code=="en");
@@ -61,10 +73,5 @@ class SettingsTest {
   using(var form=new Preferences(Options.Load(),x=>{}))
    Check(form.Text.EndsWith("Inställningar")&&form.Controls.OfType<ComboBox>().Single().SelectedIndex==3);
   Console.WriteLine("Language detection, selection and persistence OK");
-  if(args.Contains("--online")){
-   var results=Place.Search("Стокгольм");
-   Check(results.Length>0 && results[0].latitude>59 && results[0].latitude<60);
-   Console.WriteLine(results[0]);
-  }
  }
 }

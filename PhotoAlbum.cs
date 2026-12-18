@@ -31,6 +31,7 @@ sealed class PhotoAlbum : IDisposable {
     GraphicsPath outline;
     long transition;
     public bool Animating {get{return current.Image==null || previous!=null;}}
+    public int AnimationInterval {get{return previous!=null?80:200;}}
 
     public bool Matches(string path,int seconds,bool full){
         return folder==path && interval==seconds && (W==932)==full;
